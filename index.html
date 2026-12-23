@@ -119,8 +119,8 @@ dialog[open]:not(#party){animation-duration:.6s;animation-timing-function:var(--
 <div class="tabs" id="tabs"></div>
 <div id="filters"></div>
 <div id="list" aria-live="polite"></div>
-<div class="row" style="margin-top:28px"><button id="exp">Export backup</button><button id="retake">Retake interview</button><button id="imp">Import backup</button><input type="file" id="file" accept=".json,application/json" hidden></div>
-<p class="mute" style="margin-top:8px">Dev build: goals save on this phone for now — cross-phone sync is being wired up next. Export a backup anytime.</p>
+<div class="row" style="margin-top:28px"><button id="exp">Export backup</button><button id="retake">Retake interview</button><button id="imp">Import backup</button><button id="syncbtn">Phone sync</button><input type="file" id="file" accept=".json,application/json" hidden></div>
+<p class="mute" id="syncstatus" style="margin-top:8px">Goals save on this phone. Tap Phone sync to share one dashboard across both phones.</p>
 </main>
 <button class="primary fab" id="add">Add goal</button>
 <div id="iv" hidden></div>
@@ -158,7 +158,7 @@ function clean(list){
 let goals,canSave=true;
 try{const raw=localStorage.getItem(KEY);goals=raw?clean(JSON.parse(raw)):seed()}catch(e){goals=seed();canSave=false}
 function save(){
- try{if(!canSave)throw 0;localStorage.setItem(KEY,JSON.stringify(goals))}catch(e){toast('Couldn’t save on this device. Export a backup.')}
+ try{if(!canSave)throw 0;localStorage.setItem(KEY,JSON.stringify(goals));window.__ogChanged&&window.__ogChanged()}catch(e){toast('Couldn’t save on this device. Export a backup.')}
 }
 let tt;function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(tt);tt=setTimeout(()=>t.style.display='none',3000)}
 
@@ -279,6 +279,7 @@ document.addEventListener('click',e=>{
 sheet.addEventListener('submit',e=>{
  e.preventDefault();
  const f=e.target,v=Object.fromEntries(new FormData(f));
+ if(f.id=='syncf'){sheet.close();return window.__ogSaveSync&&window.__ogSaveSync(v)}
  let g=goals.find(x=>x.id==f.dataset.id);
  sheet.close();
  if(f.id=='logf')return log(g,+v.amt,v.note.trim());
@@ -399,7 +400,7 @@ $('#sky').innerHTML=[['#f2b448','-40vmax','-40vmax',17],['#f08ca0','20vh','30vw'
 const IK='ourGoals.interview.v1',PEOPLE=['Victor','Lindsey'];
 const cleanIV=x=>Object.fromEntries(PEOPLE.map(p=>{const v=x&&x[p]||{};return [p,{a:v.a&&typeof v.a=='object'?v.a:{},i:+v.i||0,done:!!v.done}]}));
 let IV;try{IV=cleanIV(JSON.parse(localStorage.getItem(IK)))}catch(e){IV=cleanIV()}
-const saveIV=()=>{try{localStorage.setItem(IK,JSON.stringify(IV))}catch(e){toast('Couldn’t save your answers')}};
+const saveIV=()=>{try{localStorage.setItem(IK,JSON.stringify(IV));window.__ogChanged&&window.__ogChanged()}catch(e){toast('Couldn’t save your answers')}};
 const wants=o=>(o=='Shared'?PEOPLE:[o]).some(p=>IV[p].a.acc_style!='Only when I ask');
 function nag(g){return stale(g)&&(view=='week'||wants(g.owner))}
 function callout(g){const n=Math.floor((Date.now()-g.updated)/DAY),h=g.owner!='Shared'&&IV[g.owner].a.acc_tone;return !wants(g.owner)?'Needs check-in':(h=='Straight talk'?`No update in ${n} days. Time to move.`:`Needs check-in, quiet for ${n} days`)}
@@ -566,6 +567,73 @@ box.addEventListener('submit',e=>{
  if(el){const v=el.value.trim();if(v==='')delete a[q.id];else a[q.id]=q.type=='t'?v:+v}
  move(1);
 });
+/* ---- Cross-phone sync (Supabase PostgREST, config entered per phone) ---- */
+const SK='ourGoals.sync.v1';
+let syncCfg=null;try{syncCfg=JSON.parse(localStorage.getItem(SK))}catch(e){}
+let applyingRemote=false,pushTimer=null,syncing=false;
+const syncReady=()=>!!(syncCfg&&syncCfg.url&&syncCfg.key&&syncCfg.household);
+function syncStatus(m){const el=$('#syncstatus');if(el)el.textContent=m}
+function syncHeaders(){return{apikey:syncCfg.key,Authorization:'Bearer '+syncCfg.key,'Content-Type':'application/json'}}
+function mergeState(remote){
+ const rGoals=clean(remote.goals||[]),rIV=cleanIV(remote.interviews);
+ const byId=new Map();
+ for(const g of [...rGoals,...goals]){const old=byId.get(g.id);if(!old||g.updated>=old.updated)byId.set(g.id,g)}
+ let merged=[...byId.values()];
+ /* drop duplicate untouched seed goals created separately on each phone */
+ const seenSeed=new Set();
+ merged=merged.filter(g=>{if(g.current||g.log.length||g.key)return true;const k=g.title+'|'+g.owner;if(seenSeed.has(k))return false;seenSeed.add(k);return true});
+ const score=v=>(v.done?1000:0)+Object.keys(v.a).length*10+(v.i||0);
+ const mergedIV={};
+ for(const p of PEOPLE)mergedIV[p]=score(IV[p])>=score(rIV[p])?IV[p]:rIV[p];
+ return{goals:merged,interviews:mergedIV};
+}
+async function pullSync(announce){
+ if(!syncReady()||syncing)return;syncing=true;
+ try{
+  const u=syncCfg.url.replace(/\/$/,'')+'/rest/v1/our_goals_state?household=eq.'+encodeURIComponent(syncCfg.household)+'&select=data,client_updated';
+  const r=await fetch(u,{headers:syncHeaders()});
+  if(!r.ok)throw new Error(r.status);
+  const rows=await r.json();
+  if(rows.length){
+   const merged=mergeState(rows[0].data||{});
+   applyingRemote=true;goals=merged.goals;IV=merged.interviews;
+   localStorage.setItem(KEY,JSON.stringify(goals));localStorage.setItem(IK,JSON.stringify(IV));
+   applyingRemote=false;render();
+   syncStatus('Synced across both phones · last checked '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}));
+   if(announce)toast('Synced');
+   await pushSync(true);
+  }else{await pushSync(true);syncStatus('Sync is on — this phone created the shared dashboard.');if(announce)toast('Sync is on')}
+ }catch(e){syncStatus('Sync could not reach the shared dashboard. Goals still save on this phone.');if(announce)toast('Sync failed — check the setup')}
+ syncing=false;
+}
+async function pushSync(force){
+ if(!syncReady()||applyingRemote)return;
+ try{
+  const u=syncCfg.url.replace(/\/$/,'')+'/rest/v1/our_goals_state?on_conflict=household';
+  const r=await fetch(u,{method:'POST',headers:{...syncHeaders(),Prefer:'resolution=merge-duplicates,return=minimal'},
+   body:JSON.stringify({household:syncCfg.household,data:{v:2,goals,interviews:IV},client_updated:Date.now()})});
+  if(!r.ok)throw new Error(r.status);
+  syncStatus('Synced across both phones · saved '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}));
+ }catch(e){if(force)syncStatus('Sync could not save to the shared dashboard. Goals still save on this phone.')}
+}
+window.__ogChanged=()=>{if(applyingRemote||!syncReady())return;clearTimeout(pushTimer);pushTimer=setTimeout(()=>pushSync(false),1200)};
+window.__ogSaveSync=v=>{
+ syncCfg={url:String(v.url||'').trim(),key:String(v.key||'').trim(),household:String(v.household||'').trim()};
+ if(!syncReady()){syncCfg=null;localStorage.removeItem(SK);return toast('Sync needs all three fields')}
+ localStorage.setItem(SK,JSON.stringify(syncCfg));toast('Connecting sync…');pullSync(true);
+};
+$('#syncbtn').onclick=()=>{
+ const c=syncCfg||{};
+ show(head('Phone sync')+`<p class="mute">Enter the same three things on both phones and you share one dashboard. The household code is your password — make it a long phrase only you two know.</p>
+ <form id="syncf">
+ <label>Supabase project URL<input name="url" type="url" placeholder="https://xxxx.supabase.co" value="${esc(c.url||'')}" required></label>
+ <label>Publishable / anon key<input name="key" type="password" autocomplete="off" value="${esc(c.key||'')}" required></label>
+ <label>Household code<input name="household" type="password" autocomplete="off" placeholder="a long phrase only you two know" value="${esc(c.household||'')}" required></label>
+ <button class="primary" style="width:100%;margin-top:12px">Save and sync</button></form>
+ ${syncReady()?'<p class="mute" style="margin-top:10px">Sync is set up on this phone. Saving again re-checks the shared dashboard.</p>':''}`);
+};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pullSync(false)});
+if(syncReady()){syncStatus('Sync is on for this phone. Checking the shared dashboard…');pullSync(false)}
 $('#retake').onclick=intro;
 if(!PEOPLE.some(p=>IV[p].done)){render();intro()}
 else if(RM)render();
